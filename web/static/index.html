@@ -1,0 +1,404 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>rf-viz</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { background: #0a0a0f; color: #e0e0e0; font-family: 'SF Mono', 'JetBrains Mono', monospace; overflow: hidden; }
+    #canvas { width: 100vw; height: 100vh; display: block; }
+
+    .panel {
+      position: fixed; z-index: 10;
+      background: rgba(10, 10, 20, 0.88); backdrop-filter: blur(14px);
+      border: 1px solid rgba(0, 255, 136, 0.15); border-radius: 10px;
+      padding: 14px 18px;
+    }
+
+    #hud { top: 14px; left: 14px; min-width: 260px; }
+    #hud h1 { font-size: 13px; color: #00ff88; margin-bottom: 8px; letter-spacing: 1.5px; text-transform: uppercase; }
+    #hud .row { display: flex; justify-content: space-between; padding: 2px 0; font-size: 11px; }
+    #hud .label { color: #667; }
+    #hud .val { color: #00ff88; }
+    #hud .val.dim { color: #ffaa00; }
+
+    #legend { bottom: 14px; left: 14px; }
+    #legend .item { display: flex; align-items: center; gap: 8px; font-size: 10px; padding: 2px 0; }
+    #legend .dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+
+    #aps { top: 14px; right: 14px; max-width: 320px; max-height: 50vh; overflow-y: auto; }
+    #aps h2 { font-size: 11px; color: #00ff88; margin-bottom: 6px; letter-spacing: 1px; }
+    #aps .ap { font-size: 10px; padding: 3px 0; border-bottom: 1px solid rgba(255,255,255,0.05); display: flex; justify-content: space-between; gap: 12px; }
+    #aps .ap .ssid { color: #aab; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 140px; }
+    #aps .ap .rssi { color: #00ff88; white-space: nowrap; }
+    #aps .ap .dist { color: #ffaa00; white-space: nowrap; }
+
+    #controls { bottom: 14px; right: 14px; font-size: 10px; }
+    #controls label { display: flex; align-items: center; gap: 5px; padding: 2px 0; cursor: pointer; }
+    #controls input[type="checkbox"] { accent-color: #00ff88; width: 13px; height: 13px; }
+    #controls input[type="range"] { width: 80px; accent-color: #00ff88; }
+
+    .status { width: 7px; height: 7px; border-radius: 50%; display: inline-block; margin-right: 5px; }
+    .status.on { background: #00ff88; box-shadow: 0 0 6px #00ff88; }
+    .status.off { background: #ff4444; box-shadow: 0 0 6px #ff4444; }
+
+    ::-webkit-scrollbar { width: 4px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(0,255,136,0.2); border-radius: 2px; }
+  </style>
+</head>
+<body>
+  <canvas id="canvas"></canvas>
+
+  <div class="panel" id="hud">
+    <h1>rf-viz</h1>
+    <div class="row"><span class="label">Status</span><span class="val"><span class="status off" id="dot"></span><span id="status">Connecting…</span></span></div>
+    <div class="row"><span class="label">Mode</span><span class="val" id="mode">—</span></div>
+    <div class="row"><span class="label">Room</span><span class="val" id="room">—</span></div>
+    <div class="row"><span class="label">Points</span><span class="val" id="pts">0</span></div>
+    <div class="row"><span class="label">APs Visible</span><span class="val" id="apCount">0</span></div>
+    <div class="row"><span class="label">BLE Devices</span><span class="val" id="bleCount">0</span></div>
+    <div class="row"><span class="label">Avg SNR</span><span class="val" id="snr">—</span></div>
+    <div class="row"><span class="label">FPS</span><span class="val" id="fps">0</span></div>
+  </div>
+
+  <div class="panel" id="aps">
+    <h2>Access Points</h2>
+    <div id="apList"></div>
+  </div>
+
+  <div class="panel" id="legend">
+    <div class="item"><div class="dot" style="background:#00ff88"></div> AP Location</div>
+    <div class="item"><div class="dot" style="background:#00aaff"></div> RSSI Field</div>
+    <div class="item"><div class="dot" style="background:#ff2266"></div> CSI Multipath</div>
+    <div class="item"><div class="dot" style="background:#aa44ff"></div> BLE Signal</div>
+    <div class="item"><div class="dot" style="background:#dd66ff"></div> BLE Device</div>
+    <div class="item"><div class="dot" style="background:#ffaa00"></div> Motion Detected</div>
+  </div>
+
+  <div class="panel" id="controls">
+    <label><input type="checkbox" id="showRSSI" checked> Signal Field</label>
+    <label><input type="checkbox" id="showCSI" checked> CSI Points</label>
+    <label><input type="checkbox" id="showAPs" checked> AP Markers</label>
+    <label><input type="checkbox" id="showBLE" checked> BLE Devices</label>
+    <label><input type="checkbox" id="showWalls" checked> Room Mesh</label>
+    <label><input type="checkbox" id="autoRot" checked> Auto Rotate</label>
+    <label>Size <input type="range" id="ptSize" min="1" max="10" value="4" step="0.5"></label>
+  </div>
+
+  <script type="importmap">
+    { "imports": { "three": "https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.module.min.js" } }
+  </script>
+
+  <script type="module">
+    import * as THREE from 'three';
+
+    // === Renderer ===
+    const canvas = document.getElementById('canvas');
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setClearColor(0x080810);
+
+    const scene = new THREE.Scene();
+    scene.fog = new THREE.FogExp2(0x080810, 0.025);
+
+    const camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.1, 100);
+    camera.position.set(8, 6, 8);
+
+    scene.add(new THREE.AmbientLight(0x223344, 0.4));
+    const grid = new THREE.GridHelper(30, 60, 0x0a1520, 0x060d12);
+    scene.add(grid);
+
+    // === Point Cloud ===
+    const MAX = 40000;
+    const pos = new Float32Array(MAX * 3);
+    const col = new Float32Array(MAX * 3);
+    const siz = new Float32Array(MAX);
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    geo.setAttribute('size', new THREE.BufferAttribute(siz, 1));
+
+    const mat = new THREE.ShaderMaterial({
+      uniforms: { uTime: { value: 0 }, uBase: { value: 4.0 } },
+      vertexShader: `
+        attribute float size;
+        varying vec3 vC;
+        uniform float uTime, uBase;
+        void main() {
+          vC = color;
+          vec4 mv = modelViewMatrix * vec4(position, 1.0);
+          gl_PointSize = size * uBase * (180.0 / -mv.z);
+          gl_Position = projectionMatrix * mv;
+        }`,
+      fragmentShader: `
+        varying vec3 vC;
+        uniform float uTime;
+        void main() {
+          float d = length(gl_PointCoord - 0.5);
+          if (d > 0.5) discard;
+          float g = 1.0 - smoothstep(0.0, 0.5, d);
+          float p = 0.92 + 0.08 * sin(uTime * 2.5);
+          gl_FragColor = vec4(vC * g * p, g * 0.85);
+        }`,
+      transparent: true, depthWrite: false, vertexColors: true,
+    });
+
+    const cloud = new THREE.Points(geo, mat);
+    scene.add(cloud);
+
+    const COLORS = {
+      ap:         new THREE.Color(0x00ff88),
+      rssi:       new THREE.Color(0x0088ff),
+      csi:        new THREE.Color(0xff2266),
+      wall:       new THREE.Color(0x334466),
+      floor:      new THREE.Color(0x1a2a3a),
+      ble:        new THREE.Color(0xaa44ff),
+      ble_device: new THREE.Color(0xdd66ff),
+    };
+
+    // === Room wireframe ===
+    let roomGroup = null;
+    function drawRoom(b) {
+      if (roomGroup) scene.remove(roomGroup);
+      roomGroup = new THREE.Group();
+      const lineMat = new THREE.LineBasicMaterial({ color: 0x00ff88, opacity: 0.25, transparent: true });
+
+      if (b.polygon && b.polygon.length >= 3) {
+        // Polygon wireframe: floor loop, ceiling loop, vertical edges
+        const poly = b.polygon;
+        const h = b.height;
+
+        // Floor loop
+        const floorPts = poly.map(v => new THREE.Vector3(v.x, 0, v.y));
+        floorPts.push(floorPts[0].clone());
+        const floorGeo = new THREE.BufferGeometry().setFromPoints(floorPts);
+        roomGroup.add(new THREE.Line(floorGeo, lineMat));
+
+        // Ceiling loop
+        const ceilPts = poly.map(v => new THREE.Vector3(v.x, h, v.y));
+        ceilPts.push(ceilPts[0].clone());
+        const ceilGeo = new THREE.BufferGeometry().setFromPoints(ceilPts);
+        roomGroup.add(new THREE.Line(ceilGeo, lineMat));
+
+        // Vertical edges at each vertex
+        for (const v of poly) {
+          const vertPts = [new THREE.Vector3(v.x, 0, v.y), new THREE.Vector3(v.x, h, v.y)];
+          const vertGeo = new THREE.BufferGeometry().setFromPoints(vertPts);
+          roomGroup.add(new THREE.Line(vertGeo, lineMat));
+        }
+      } else {
+        // Fallback: box wireframe
+        const g = new THREE.BoxGeometry(b.width, b.height, b.length);
+        const e = new THREE.EdgesGeometry(g);
+        const box = new THREE.LineSegments(e, lineMat);
+        box.position.set(b.width / 2, b.height / 2, b.length / 2);
+        roomGroup.add(box);
+      }
+
+      scene.add(roomGroup);
+    }
+
+    // Compute bounding box center from polygon or dimensions
+    function roomCenter(b) {
+      if (b.polygon && b.polygon.length >= 3) {
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+        for (const v of b.polygon) {
+          if (v.x < minX) minX = v.x;
+          if (v.x > maxX) maxX = v.x;
+          if (v.y < minY) minY = v.y;
+          if (v.y > maxY) maxY = v.y;
+        }
+        return { x: (minX + maxX) / 2, y: b.height / 2, z: (minY + maxY) / 2 };
+      }
+      return { x: b.width / 2, y: b.height / 2, z: b.length / 2 };
+    }
+
+    // === AP / BLE Device Labels ===
+    const apMarkers = new Map();
+    function updateAPMarkers(points) {
+      const markers = points.filter(p => p.type === 'ap' || p.type === 'ble_device');
+      // Remove old
+      apMarkers.forEach((m, key) => {
+        if (!markers.find(a => (a.label || `${a.x},${a.y}`) === key)) {
+          scene.remove(m);
+          apMarkers.delete(key);
+        }
+      });
+      // Add/update
+      markers.forEach(pt => {
+        const key = pt.label || `${pt.x.toFixed(1)},${pt.y.toFixed(1)}`;
+        if (!apMarkers.has(key)) {
+          let g, meshMat;
+          if (pt.type === 'ble_device') {
+            g = new THREE.TetrahedronGeometry(0.12);
+            meshMat = new THREE.MeshBasicMaterial({ color: 0xdd66ff, wireframe: true });
+          } else {
+            g = new THREE.OctahedronGeometry(0.12);
+            meshMat = new THREE.MeshBasicMaterial({ color: 0x00ffaa, wireframe: true });
+          }
+          const mesh = new THREE.Mesh(g, meshMat);
+          scene.add(mesh);
+          apMarkers.set(key, mesh);
+        }
+        const mesh = apMarkers.get(key);
+        mesh.position.set(pt.x, pt.z, pt.y); // y/z swap
+      });
+    }
+
+    // === Camera orbit ===
+    let theta = 0.8, phi = 0.6, dist = 14;
+    let drag = false, lm = { x: 0, y: 0 };
+    canvas.addEventListener('mousedown', e => { drag = true; lm = { x: e.clientX, y: e.clientY }; });
+    canvas.addEventListener('mouseup', () => drag = false);
+    canvas.addEventListener('mouseleave', () => drag = false);
+    canvas.addEventListener('mousemove', e => {
+      if (!drag) return;
+      theta -= (e.clientX - lm.x) * 0.005;
+      phi = Math.max(0.1, Math.min(1.5, phi - (e.clientY - lm.y) * 0.005));
+      lm = { x: e.clientX, y: e.clientY };
+    });
+    canvas.addEventListener('wheel', e => { dist = Math.max(3, Math.min(30, dist + e.deltaY * 0.015)); });
+    // Touch support
+    canvas.addEventListener('touchstart', e => { drag = true; lm = { x: e.touches[0].clientX, y: e.touches[0].clientY }; });
+    canvas.addEventListener('touchend', () => drag = false);
+    canvas.addEventListener('touchmove', e => {
+      if (!drag || !e.touches[0]) return;
+      theta -= (e.touches[0].clientX - lm.x) * 0.005;
+      phi = Math.max(0.1, Math.min(1.5, phi - (e.touches[0].clientY - lm.y) * 0.005));
+      lm = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+    });
+
+    // === UI ===
+    const filters = { showRSSI: true, showCSI: true, showAPs: true, showBLE: true };
+    ['showRSSI', 'showCSI', 'showAPs', 'showBLE'].forEach(id => {
+      document.getElementById(id).addEventListener('change', e => filters[id] = e.target.checked);
+    });
+    document.getElementById('ptSize').addEventListener('input', e => mat.uniforms.uBase.value = +e.target.value);
+    let autoRot = true;
+    document.getElementById('autoRot').addEventListener('change', e => autoRot = e.target.checked);
+
+    // === WebSocket ===
+    let frame = null, fc = 0, lastFPS = performance.now();
+
+    function connect() {
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${proto}//${location.host}/ws`);
+      ws.onopen = () => {
+        document.getElementById('dot').className = 'status on';
+        document.getElementById('status').textContent = 'Live';
+      };
+      ws.onmessage = e => { try { frame = JSON.parse(e.data); fc++; } catch {} };
+      ws.onclose = () => {
+        document.getElementById('dot').className = 'status off';
+        document.getElementById('status').textContent = 'Reconnecting…';
+        setTimeout(connect, 2000);
+      };
+      ws.onerror = () => ws.close();
+    }
+    connect();
+
+    // === Update ===
+    function update(f) {
+      if (!f) return;
+      drawRoom(f.room_bounds);
+      updateAPMarkers(f.points);
+
+      let idx = 0;
+
+      for (const p of f.points) {
+        if (idx >= MAX) break;
+        if (p.type === 'rssi' && !filters.showRSSI) continue;
+        if (p.type === 'csi' && !filters.showCSI) continue;
+        if (p.type === 'ap' && !filters.showAPs) continue;
+        if ((p.type === 'ble' || p.type === 'ble_device') && !filters.showBLE) continue;
+
+        let c = COLORS[p.type] || COLORS.rssi;
+        // Highlight motion
+        if (p.velocity > 0.3) c = new THREE.Color(0xffaa00);
+
+        pos[idx * 3] = p.x;
+        pos[idx * 3 + 1] = p.z; // swap y/z
+        pos[idx * 3 + 2] = p.y;
+        col[idx * 3] = c.r;
+        col[idx * 3 + 1] = c.g;
+        col[idx * 3 + 2] = c.b;
+        siz[idx] = (p.type === 'ap' || p.type === 'ble_device') ? 3.0 : (1.0 + p.intensity * 2.0);
+        idx++;
+      }
+      for (let i = idx; i < MAX; i++) pos[i * 3 + 1] = -999;
+
+      geo.attributes.position.needsUpdate = true;
+      geo.attributes.color.needsUpdate = true;
+      geo.attributes.size.needsUpdate = true;
+      geo.setDrawRange(0, idx);
+
+      // HUD
+      document.getElementById('pts').textContent = idx.toLocaleString();
+      document.getElementById('mode').textContent = f.csi_metadata.mode;
+
+      const b = f.room_bounds;
+      if (b.polygon && b.polygon.length >= 3) {
+        document.getElementById('room').textContent = `${b.polygon.length}-vertex, ${b.width.toFixed(1)}m x ${b.length.toFixed(1)}m bbox`;
+      } else {
+        document.getElementById('room').textContent = `${b.width}m x ${b.length}m x ${b.height}m`;
+      }
+
+      document.getElementById('apCount').textContent = f.ap_count;
+      document.getElementById('bleCount').textContent = f.ble_count || 0;
+      document.getElementById('snr').textContent = f.csi_metadata.snr_db > 0 ? f.csi_metadata.snr_db.toFixed(1) + ' dB' : '—';
+
+      // AP list
+      const aps = f.points.filter(p => p.type === 'ap');
+      const listEl = document.getElementById('apList');
+      listEl.innerHTML = aps.map(ap => {
+        const parts = (ap.label || '').match(/^(.+?)\s*\((.+?),\s*~(.+?)\)$/);
+        if (!parts) return '';
+        return `<div class="ap"><span class="ssid">${parts[1]}</span><span class="rssi">${parts[2]}</span><span class="dist">${parts[3]}</span></div>`;
+      }).join('');
+    }
+
+    // === Render ===
+    const clock = new THREE.Clock();
+    function animate() {
+      requestAnimationFrame(animate);
+      const t = clock.getElapsedTime();
+      mat.uniforms.uTime.value = t;
+
+      if (autoRot && !drag) theta += 0.002;
+
+      const center = frame ? roomCenter(frame.room_bounds) : { x: 2.5, y: 1.4, z: 2 };
+      camera.position.x = center.x + dist * Math.sin(phi) * Math.cos(theta);
+      camera.position.y = center.y + dist * Math.cos(phi);
+      camera.position.z = center.z + dist * Math.sin(phi) * Math.sin(theta);
+      camera.lookAt(center.x, center.y, center.z);
+
+      // Pulse AP markers
+      apMarkers.forEach(m => {
+        const s = 1 + 0.15 * Math.sin(t * 3);
+        m.scale.set(s, s, s);
+      });
+
+      update(frame);
+
+      const now = performance.now();
+      if (now - lastFPS > 1000) {
+        document.getElementById('fps').textContent = fc;
+        fc = 0;
+        lastFPS = now;
+      }
+
+      renderer.render(scene, camera);
+    }
+    animate();
+
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+  </script>
+</body>
+</html>
